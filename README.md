@@ -6,7 +6,7 @@ Give AI coding agents the API keys they need, without the values ever entering t
 
 The agent sees **names and notes**. The value goes from your password manager straight into the environment of the one command that needs it, so it never lands in the transcript, the model provider's logs, your shell history, or a stray `.env` file.
 
-Works with **1Password** service accounts and **Bitwarden Secrets Manager** machine accounts, and with any agent that can run a shell command: Claude Code, Codex, Cursor, Aider and the rest. It is a single Rust binary with nothing to install at run time; its only dependency is `serde_json`.
+Works with **1Password** service accounts and **Bitwarden Secrets Manager** machine accounts, and with any agent that can run a shell command: Claude Code, Codex, Cursor, Aider and the rest. It ships as a single Rust binary.
 
 ## Why
 
@@ -124,7 +124,7 @@ Each is a subcommand of `open-agent-keys`:
 
 - `list [WORD]`: names, tags and notes, filtered by WORD; never values
 - `run NAME[=SECRET]... -- CMD`: run CMD with only those secrets as env vars
-- `env FILE NAME[=SECRET]...`: write those lines into a dotenv file (mode 600)
+- `env FILE NAME[=SECRET]...`: update those lines in a mode-600 dotenv file. The replacement is written in the target directory and published atomically. Symbolic links keep pointing to their target. Files with multiple hard links are refused so their aliases stay consistent.
 - `add "Title" --note TEXT [--scope S] [--tag T]...`: create a key from one line on stdin
 - `note NAME TEXT`: replace a key's note
 - `rm NAME`: remove a key
