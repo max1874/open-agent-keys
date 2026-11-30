@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
@@ -476,6 +476,32 @@ fn dotenv_value(name: &str, value: &str) -> String {
     format!("'{value}'")
 }
 
+fn dotenv_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_owned();
+    // Replacing a link would sever it. Follow even a relative link to a new file.
+    for _ in 0..=40 {
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.is_symlink() => target = target.with_file_name(fs::read_link(&target)?),
+            Ok(m) if !m.is_file() || m.nlink() > 1 => {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "atomic export requires a regular file with a single hard link"));
+            }
+            Ok(_) => return Ok(target),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(target),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(ErrorKind::InvalidInput, "too many symbolic links"))
+}
+
+fn write_dotenv(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    staged.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+    staged.write_all(contents)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
 fn cmd_env(keys: &Keys, args: &[String]) {
     if args.len() < 2 {
         die("usage: open-agent-keys env FILE NAME[=SECRET]...")
@@ -485,11 +511,15 @@ fn cmd_env(keys: &Keys, args: &[String]) {
     for (k, v) in &mut values {
         *v = dotenv_value(k, v);
     }
-    let existing = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => die(format!("cannot read {}: {e}", path.display())),
-    };
+    let target = dotenv_target(path).unwrap_or_else(|e| die(format!("cannot export to {}: {e}", path.display())));
+    let mut existing = String::new();
+    // Require write access to an existing file even when its parent permits a rename.
+    let read = fs::OpenOptions::new().read(true).write(true).open(&target).and_then(|mut f| f.read_to_string(&mut existing));
+    match read {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => die(format!("cannot open {}: {e}", path.display())),
+    }
     let mut done = Vec::new();
     let mut lines: Vec<String> = existing
         .lines()
@@ -505,12 +535,8 @@ fn cmd_env(keys: &Keys, args: &[String]) {
         })
         .collect();
     lines.extend(values.iter().filter(|(k, _)| !done.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")));
-    let written = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).and_then(|mut f| {
-        // An existing file keeps its mode through O_TRUNC; tighten it before writing.
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all((lines.join("\n") + "\n").as_bytes())
-    });
-    written.unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
+    write_dotenv(&target, (lines.join("\n") + "\n").as_bytes())
+        .unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
     let names: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
     println!("wrote {} to {}", names.join(", "), path.display());
 }
