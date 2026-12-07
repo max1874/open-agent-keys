@@ -18,7 +18,8 @@ what stays the same across versions.
 
 - Reach keys only through `open-agent-keys`. Never print, echo or paste a value,
   and never run a command that would (`env`, `printenv`, `echo $KEY`, `cat` of a
-  file `env` wrote, a debug flag that logs headers).
+  file `env` wrote, a debug flag that logs headers). `run` masks a value the child
+  prints, but not one the child decodes or transforms first: don't count on it.
 - If a command fails, report the error to the user and stop. Do not search files,
   shell history, app configs or browser profiles for keys, and do not retry in
   another form.
