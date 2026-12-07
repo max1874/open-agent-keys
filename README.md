@@ -123,7 +123,7 @@ pbpaste | open-agent-keys add "OpenAI Scripts" --tag OpenAI \
 Each is a subcommand of `open-agent-keys`:
 
 - `list [WORD]`: names, tags and notes, filtered by WORD; never values
-- `run NAME[=SECRET]... -- CMD`: run CMD with only those secrets as env vars
+- `run NAME[=SECRET]... -- CMD`: run CMD with only those secrets as env vars. Its stdout and stderr pass through `open-agent-keys`, which replaces each value, its percent-encoded and base64 forms, and any 12 bytes in a row of them with `***` (values shorter than six characters are left alone). The child therefore writes to pipes, not a terminal, and output whose end could be the start of a value waits for the next write or for the child to exit.
 - `env FILE NAME[=SECRET]...`: update those lines in a mode-600 dotenv file. The replacement is written in the target directory and published atomically. Symbolic links keep pointing to their target. Files with multiple hard links are refused so their aliases stay consistent.
 - `add "Title" --note TEXT [--scope S] [--tag T]...`: create a key from one line on stdin
 - `note NAME TEXT`: replace a key's note
@@ -175,10 +175,11 @@ Bitwarden's regular password manager CLI (`bw`) is not supported, on purpose. It
 
 - The agent's credential sees only the scopes you granted, never your personal vault.
 - No value passes through `open-agent-keys`'s own output or its cache.
+- A value a `run` child prints as is, percent-encoded or in base64, whole or 12 bytes or more of it, reaches the screen as `***`. A command that echoes a bad argument, such as `psql` given a value that is not a connection string, no longer puts the value in the transcript.
 
 **It does not protect against:**
 
-- **A child command that prints or logs its environment.** `run` hands the value to the child; what the child does with it is up to the child.
+- **A child command that prints or logs a value in another form.** `run` masks the value as is, percent-encoded and in base64. Fewer than 12 bytes of it, a value the child derives from it (a password decoded out of a JSON bundle), or a value written to a file or sent over the network gets through.
 - **An agent that reads the token file.** The agent runs as you, and `open-agent-keys` needs that file, so the agent can read it and call `op` or `bws` directly. The instructions forbid it, and the token's grant limits what it reaches. Keep the file at mode 600, and revoke the service account or machine account if the machine is compromised.
 - **An agent that ignores its instructions** and runs `env` into a file it then reads. The instructions and the transcript make that visible, not impossible.
 

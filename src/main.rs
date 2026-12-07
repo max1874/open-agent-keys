@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
 
@@ -19,7 +19,8 @@ scopes in ~/.config/open-agent-keys/config.ini. Agents see names and notes; a va
 straight into the environment of the command that needs it.
 
   open-agent-keys list [WORD]                  names, tags and notes; never values
-  open-agent-keys run NAME[=SECRET]... -- CMD  run CMD with only those secrets as env vars
+  open-agent-keys run NAME[=SECRET]... -- CMD  run CMD with only those secrets as env vars;
+                                               its output shows them as ***
   open-agent-keys env FILE NAME[=SECRET]...    write/replace those lines in a dotenv file (mode 600)
   open-agent-keys add "Title" --note TEXT [--scope SCOPE] [--tag TAG]...
                                                create from stdin (`pbpaste | open-agent-keys add ...`)
@@ -449,8 +450,107 @@ fn cmd_run(keys: &Keys, args: &[OsString]) {
     if specs.is_empty() || cmd.is_empty() {
         usage()
     }
-    let err = Command::new(&cmd[0]).args(&cmd[1..]).envs(keys.pick(&specs)).exec();
-    die(format!("cannot run {}: {err}", cmd[0].to_string_lossy()))
+    let values = keys.pick(&specs);
+    let needles = masks(&values);
+    // Output goes through us, not straight to the terminal: a command that echoes a bad
+    // argument (psql given a value that is not a connection string) would print the value.
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .envs(values)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| die(format!("cannot run {}: {e}", cmd[0].to_string_lossy())));
+    let (out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    std::thread::scope(|s| {
+        s.spawn(|| copy_masked(err, io::stderr(), &needles));
+        copy_masked(out, io::stdout(), &needles);
+    });
+    let status = child.wait().unwrap_or_else(|e| die(format!("{} did not finish: {e}", cmd[0].to_string_lossy())));
+    process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// Each value as a child might print it: as is, percent-encoded (inside a URL), and base64.
+/// Values under six characters are left alone: masking them would garble ordinary output.
+fn masks(values: &[(String, String)]) -> Vec<Vec<u8>> {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut needles: Vec<Vec<u8>> = Vec::new();
+    for (_, v) in values.iter().filter(|(_, v)| v.len() >= 6) {
+        let encoded: String = v
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let base64: Vec<u8> = v
+            .as_bytes()
+            .chunks(3)
+            .flat_map(|c| {
+                let n = c.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+                (0..4).map(move |i| if i <= c.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' })
+            })
+            .collect();
+        needles.extend([v.as_bytes().to_vec(), encoded.into_bytes(), base64]);
+    }
+    needles.sort();
+    needles.dedup();
+    needles
+}
+
+/// This many bytes in a row from a value count as the value: commands print parts of what they
+/// were given (psql stops at the first `=`), and a prefix is as good as the key to whoever reads it.
+const MIN_RUN: usize = 12;
+
+/// `buf` with every run of a value replaced by `***`, and how many trailing bytes of `buf` were
+/// held back unmasked because more input could still extend a run there.
+fn mask(buf: &[u8], needles: &[Vec<u8>], more: bool) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(buf.len());
+    let mut i = 0;
+    while i < buf.len() {
+        let mut run = 0;
+        for s in needles {
+            // A short value counts only whole; a long one from any MIN_RUN bytes of it.
+            let (need, starts) = if s.len() < MIN_RUN { (s.len(), 1) } else { (MIN_RUN, s.len()) };
+            for j in 0..starts {
+                let len = buf[i..].iter().zip(&s[j..]).take_while(|(a, b)| a == b).count();
+                if more && i + len == buf.len() && j + len < s.len() {
+                    return (out, buf.len() - i);
+                }
+                if len >= need {
+                    run = run.max(len);
+                }
+            }
+        }
+        if run > 0 {
+            out.extend_from_slice(b"***");
+            i += run;
+        } else {
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    (out, 0)
+}
+
+/// Copies as output arrives, holding back only a tail that more output could turn into a value.
+fn copy_masked(mut from: impl Read, mut to: impl Write, needles: &[Vec<u8>]) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match from.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => 0,
+        };
+        pending.extend_from_slice(&chunk[..n]);
+        let (masked, held) = mask(&pending, needles, n > 0);
+        // A reader that went away (`| head`) ends the copy; the child then meets a closed pipe.
+        if to.write_all(&masked).and_then(|_| to.flush()).is_err() || n == 0 {
+            return;
+        }
+        pending.drain(..pending.len() - held);
+    }
 }
 
 /// `NAME=` at the start of a dotenv line, with any leading `export`: (everything before NAME, NAME).
