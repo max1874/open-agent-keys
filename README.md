@@ -37,7 +37,7 @@ flowchart LR
 - **Scopes.** Each vault or project you list in the config is a scope. A scope can carry a name prefix, so `WORK_GEMINI` can only be a company key.
 - **Names.** A key's name comes from its title: "OpenAI Scripts" becomes `OPENAI_SCRIPTS`. Agents find keys with `list` and pick by note.
 - **Values.** `run` puts the value in a child process's environment. `env` writes it to a mode-600 dotenv file for tools that only read files.
-- **Cache.** Names and notes (never values) are cached, so a 1Password service account's request quota goes on reads that matter.
+- **Cache.** Names and notes are cached, so a 1Password service account's request quota goes on reads that matter. Values are kept only if you [turn that on](#keeping-values).
 
 ## Quick start
 
@@ -156,6 +156,23 @@ prefix = WORK_
 - **No guessing on clashes.** If two items map to the same name (say "API Key" and "API-Key"), every command stops and asks you to rename one.
 - **Tags stay grouped (1Password).** Tags nest under the scope (`Work/Gemini`), so the 1Password sidebar never mixes the two.
 
+## Keeping values
+
+1Password allows a service account 1,000 requests a day on personal and Families plans ([limits](https://developer.1password.com/docs/service-accounts/rate-limits/)). A script that reads one key on every call can use that up, and then no key can be read until the day is over. To avoid it, let `open-agent-keys` keep the values it has read:
+
+```ini
+[store]
+type = 1password
+cache_values = 24h
+```
+
+- **Within that time** (`h` or `d`), a key read before comes from `values.json` in the config directory and costs no request.
+- **While the store is rate-limiting**, an older kept value is used as well, with a line on stderr saying how old it is. `list` shows the names it last saw. Any other failure still stops the command.
+- **When you replace a key** in the store, run `open-agent-keys list`: it drops the values of items that changed or went away. Until then, the old value can be used for as long as you set.
+- **Turning it off** (removing the line) deletes the file at the next command.
+
+It is off by default because the values then sit on your disk, unencrypted, in a file only you can read (mode 600). The token file beside it already opens the same keys, with one difference: revoking the token does not take back values already kept. Delete `values.json` too.
+
 ## 1Password and Bitwarden compared
 
 | | 1Password | Bitwarden Secrets Manager |
@@ -174,13 +191,13 @@ Bitwarden's regular password manager CLI (`bw`) is not supported, on purpose. It
 **It guarantees:**
 
 - The agent's credential sees only the scopes you granted, never your personal vault.
-- No value passes through `open-agent-keys`'s own output or its cache.
+- No value passes through `open-agent-keys`'s own output, and none is kept on disk unless you set `cache_values`.
 - A value a `run` child prints as is, percent-encoded or in base64, whole or 12 bytes or more of it, reaches the screen as `***`. A command that echoes a bad argument, such as `psql` given a value that is not a connection string, no longer puts the value in the transcript.
 
 **It does not protect against:**
 
 - **A child command that prints or logs a value in another form.** `run` masks the value as is, percent-encoded and in base64. Fewer than 12 bytes of it, a value the child derives from it (a password decoded out of a JSON bundle), or a value written to a file or sent over the network gets through.
-- **An agent that reads the token file.** The agent runs as you, and `open-agent-keys` needs that file, so the agent can read it and call `op` or `bws` directly. The instructions forbid it, and the token's grant limits what it reaches. Keep the file at mode 600, and revoke the service account or machine account if the machine is compromised.
+- **An agent that reads the token file**, or `values.json` with `cache_values` on. The agent runs as you, and `open-agent-keys` needs those files, so the agent can read them, or call `op` or `bws` directly. The instructions forbid it, and the token's grant limits what it reaches. Keep them at mode 600, and revoke the service account or machine account if the machine is compromised.
 - **An agent that ignores its instructions** and runs `env` into a file it then reads. The instructions and the transcript make that visible, not impossible.
 
 ## FAQ
