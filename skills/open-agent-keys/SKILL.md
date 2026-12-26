@@ -23,7 +23,7 @@ what stays the same across versions.
 - If a command fails, report the error to the user and stop. Do not search files,
   shell history, app configs or browser profiles for keys, and do not retry in
   another form.
-- Never read its token file or call `op` or `bws` with it yourself. Never use the
+- Never read its token file or its `kept-values` folder, or call `op` or `bws` with it yourself. Never use the
   password manager's own app, browser extension, or CLI signed in as the user:
   those see the user's personal vault.
 - A name that starts with a scope prefix (such as `WORK_`) serves that scope's work
@@ -42,3 +42,7 @@ what stays the same across versions.
   note for the next agent: the provider, the purpose, and the console it was
   created in.
 - When a key is replaced, revoke the old one at the provider, then `rm` it.
+- If a provider rejects a key whose value was just changed in the store, run `list`
+  and try once more: a kept value may be the old one, and `list` drops it.
+- A line saying the store is rate-limiting is not a failure when the command went on:
+  it used a value or names kept from before. Say so if the result looks wrong.

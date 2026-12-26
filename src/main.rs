@@ -6,10 +6,11 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = r#"open-agent-keys: give AI agents API keys without putting the values in the transcript.
 
@@ -31,7 +32,11 @@ straight into the environment of the command that needs it.
 A key's NAME is its scope's prefix plus its title in upper case, spaces as underscores:
 "Gemini Prod" in a scope with prefix WORK_ is WORK_GEMINI_PROD.
 NAME=SECRET exposes secret SECRET under env name NAME, e.g.
-  open-agent-keys run OPENAI_API_KEY=OPENAI_SCRIPTS -- python3 script.py"#;
+  open-agent-keys run OPENAI_API_KEY=OPENAI_SCRIPTS -- python3 script.py
+
+With `cache_values = 24h` under [store], a value read in the last 24 hours comes from a local
+file instead of the store, and an older one still serves while the store is rate-limiting.
+If a provider rejects a key that was just replaced, run `list`: it drops values that changed."#;
 
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("open-agent-keys: {msg}");
@@ -66,6 +71,13 @@ struct Entry {
 enum Kind {
     OnePassword,
     Bitwarden,
+}
+
+/// The store refused because of its request quota; everything else it can say ends the run.
+struct Limited(String);
+
+fn unlimited<T>(result: Result<T, Limited>) -> T {
+    result.unwrap_or_else(|Limited(e)| die(e))
 }
 
 /// A password-manager CLI signed in with a token that sees only the configured scopes.
@@ -104,32 +116,31 @@ impl Store {
         child.wait_with_output().unwrap_or_else(|e| die(format!("{} did not finish: {e}", self.cli())))
     }
 
-    fn fail(&self, out: &Output) -> ! {
-        let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect();
-        die(format!("{} failed (tell the user; do not look for keys elsewhere): {err}", self.cli()))
+    fn fail(&self, out: &Output) -> Limited {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let start: String = err.trim().chars().take(300).collect();
+        let message = format!("{} failed (tell the user; do not look for keys elsewhere): {start}", self.cli());
+        if err.to_lowercase().contains("too many requests") { Limited(message) } else { die(message) }
     }
 
-    fn check(&self, args: &[&str], stdin: Option<&str>) -> Vec<u8> {
+    fn check(&self, args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>, Limited> {
         let out = self.call(args, stdin);
-        if !out.status.success() {
-            self.fail(&out)
-        }
-        out.stdout
+        if out.status.success() { Ok(out.stdout) } else { Err(self.fail(&out)) }
     }
 
-    fn query(&self, args: &[&str], stdin: Option<&str>) -> Value {
-        let out = self.check(args, stdin);
+    fn query(&self, args: &[&str], stdin: Option<&str>) -> Result<Value, Limited> {
+        let out = self.check(args, stdin)?;
         if out.trim_ascii().is_empty() {
-            return Value::Null;
+            return Ok(Value::Null);
         }
         // Never echo the output: it may carry values.
-        serde_json::from_slice(&out).unwrap_or_else(|_| die(format!("{} printed something other than JSON", self.cli())))
+        Ok(serde_json::from_slice(&out).unwrap_or_else(|_| die(format!("{} printed something other than JSON", self.cli()))))
     }
 
-    fn items(&self, scope: &Scope) -> Vec<Entry> {
+    fn items(&self, scope: &Scope) -> Result<Vec<Entry>, Limited> {
         let (list, title, updated_at) = match self.kind {
-            Kind::OnePassword => (self.query(&["item", "list", "--vault", &scope.id, "--format", "json"], None), "title", "updated_at"),
-            Kind::Bitwarden => (self.query(&["secret", "list", &scope.id], None), "key", "revisionDate"),
+            Kind::OnePassword => (self.query(&["item", "list", "--vault", &scope.id, "--format", "json"], None)?, "title", "updated_at"),
+            Kind::Bitwarden => (self.query(&["secret", "list", &scope.id], None)?, "key", "revisionDate"),
         };
         // The Bitwarden listing carries values too; only these fields leave this method.
         let entry = |i: &Value| Entry {
@@ -140,29 +151,29 @@ impl Store {
             note: (self.kind == Kind::Bitwarden).then(|| text(&i["note"])),
             scope: scope.name.clone(),
         };
-        list.as_array().map(Vec::as_slice).unwrap_or_default().iter().map(entry).collect()
+        Ok(list.as_array().map(Vec::as_slice).unwrap_or_default().iter().map(entry).collect())
     }
 
-    fn note(&self, scope: &str, item: &str) -> String {
+    fn note(&self, scope: &str, item: &str) -> Result<String, Limited> {
         let args = ["item", "get", item, "--vault", scope, "--fields", "label=notesPlain", "--format", "json"];
-        text(&self.query(&args, None)["value"])
+        Ok(text(&self.query(&args, None)?["value"]))
     }
 
-    fn read(&self, scope: &str, item: &str) -> Option<String> {
+    fn read(&self, scope: &str, item: &str) -> Result<Option<String>, Limited> {
         match self.kind {
             Kind::OnePassword => {
                 // API Credential items keep the value in `credential`, Login items in `password`.
                 for field in ["credential", "password"] {
                     let out = self.call(&["read", "--no-newline", &format!("op://{scope}/{item}/{field}")], None);
                     if out.status.success() {
-                        return Some(String::from_utf8(out.stdout).unwrap_or_else(|_| die("the value is not UTF-8")));
+                        return Ok(Some(String::from_utf8(out.stdout).unwrap_or_else(|_| die("the value is not UTF-8"))));
                     }
                     let err = String::from_utf8_lossy(&out.stderr);
                     if err.contains("isn't an item") {
-                        return None;
+                        return Ok(None);
                     }
                     if !err.contains("does not have a field") {
-                        self.fail(&out)
+                        return Err(self.fail(&out));
                     }
                 }
                 die("the item has neither a `credential` nor a `password` field")
@@ -172,12 +183,12 @@ impl Store {
                 if out.status.success() {
                     let s: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| die("bws printed something other than JSON"));
                     // A secret moved to another project after the cache was written belongs to that scope now.
-                    return (s["projectId"] == scope).then(|| text(&s["value"]));
+                    return Ok((s["projectId"] == scope).then(|| text(&s["value"])));
                 }
                 if String::from_utf8_lossy(&out.stderr).contains("404") {
-                    return None;
+                    return Ok(None);
                 }
-                self.fail(&out)
+                Err(self.fail(&out))
             }
         }
     }
@@ -190,29 +201,29 @@ impl Store {
                     {"id": "credential", "type": "CONCEALED", "label": "credential", "value": value},
                     {"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": note},
                 ]});
-                self.query(&["item", "create", "--vault", scope, "--format", "json", "-"], Some(&item.to_string()));
+                unlimited(self.query(&["item", "create", "--vault", scope, "--format", "json", "-"], Some(&item.to_string())));
             }
             // bws takes the value only as an argument, visible to `ps` for as long as bws runs.
             Kind::Bitwarden => {
-                self.query(&["secret", "create", &format!("--note={note}"), "--", title, value, scope], None);
+                unlimited(self.query(&["secret", "create", &format!("--note={note}"), "--", title, value, scope], None));
             }
         }
     }
 
     fn set_note(&self, scope: &str, item: &str, text: &str) {
-        match self.kind {
+        unlimited(match self.kind {
             // op echoes the edited item, values included; query() parses it and prints nothing.
             Kind::OnePassword => self.query(&["item", "edit", item, "--vault", scope, "--format", "json", &format!("notesPlain={text}")], None),
             Kind::Bitwarden => self.query(&["secret", "edit", item, &format!("--note={text}")], None),
-        };
+        });
     }
 
     fn remove(&self, scope: &str, item: &str) {
-        match self.kind {
+        unlimited(match self.kind {
             Kind::OnePassword => self.check(&["item", "delete", item, "--vault", scope, "--archive"], None),
             // Plain text ("1 secret deleted successfully.") even with --output json.
             Kind::Bitwarden => self.check(&["secret", "delete", item], None),
-        };
+        });
     }
 }
 
@@ -252,10 +263,51 @@ fn parse_ini(path: &Path, text: &str) -> Vec<(String, BTreeMap<String, String>)>
     sections
 }
 
+/// `24h` or `7d`, in seconds.
+fn duration(text: &str) -> Option<u64> {
+    let (n, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
+    let seconds = match unit {
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    };
+    n.parse::<u64>().ok().filter(|&n| n > 0)?.checked_mul(seconds)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The folder of kept values, inside the config directory.
+const VALUES: &str = "kept-values";
+
+/// Deletes the kept values whose (item id, scope id, version) `stale` picks. Files this tool did not
+/// write stay.
+fn forget(dir: &Path, stale: impl Fn(&str, &str, &str) -> bool) -> io::Result<()> {
+    let files = match fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        let file = file?;
+        let v = Keys::load_map(&file.path());
+        let (Some(scope), Some(version), true) = (v.get("scope"), v.get("updated_at"), v.contains_key("read_at")) else { continue };
+        if stale(&file.file_name().to_string_lossy(), &text(scope), &text(version)) {
+            match fs::remove_file(file.path()) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Keys {
     store: Store,
     scopes: Vec<Scope>,
     dir: PathBuf,
+    /// How long a value read from the store answers later reads; None keeps values off the disk.
+    keep_values: Option<u64>,
 }
 
 impl Keys {
@@ -287,6 +339,15 @@ impl Keys {
         if scopes.is_empty() || scopes.iter().any(|s| s.id.is_empty()) {
             die(format!("{}: add at least one [scope NAME] section with an id", path.display()))
         }
+        let keep_values = store.get("cache_values").map(|t| {
+            duration(t).unwrap_or_else(|| die(format!("{}: `cache_values` takes hours or days, such as 24h or 7d", path.display())))
+        });
+        if keep_values.is_none() {
+            // Turned off: nothing it kept stays behind, whatever state the token is in.
+            let values = dir.join(VALUES);
+            forget(&values, |_, _, _| true).unwrap_or_else(|e| die(format!("cannot delete from {}: {e}; tell the user", values.display())));
+            let _ = fs::remove_dir(values);
+        }
         let token_file = store.get("token_file").map_or_else(|| dir.join("token"), |t| expand(t));
         let token = fs::read_to_string(&token_file)
             .unwrap_or_else(|e| die(format!("cannot read {}: {e}; tell the user, do not look for keys elsewhere", token_file.display())))
@@ -295,7 +356,7 @@ impl Keys {
         if token.is_empty() {
             die(format!("{} is empty; tell the user", token_file.display()))
         }
-        Keys { store: Store { kind, token }, scopes, dir }
+        Keys { store: Store { kind, token }, scopes, dir, keep_values }
     }
 
     fn scope(&self, name: &str) -> Option<&Scope> {
@@ -337,25 +398,59 @@ impl Keys {
         self.dir.join("cache.json")
     }
 
-    fn load_cache(&self) -> Map<String, Value> {
-        let raw = fs::read(self.cache_file()).unwrap_or_default();
-        match serde_json::from_slice(&raw) {
+    /// One file per item, so agents reading different keys at once do not overwrite each other.
+    /// Only with `cache_values`.
+    fn value_file(&self, id: &str) -> PathBuf {
+        self.dir.join(VALUES).join(id)
+    }
+
+    fn load_map(path: &Path) -> Map<String, Value> {
+        match serde_json::from_slice(&fs::read(path).unwrap_or_default()) {
             Ok(Value::Object(map)) => map,
             _ => Map::new(),
         }
     }
 
+    /// The kept value of an item and its age in seconds. It counts only for the vault or project it
+    /// was read from and the item version last listed, so a listing retires it wherever it was copied.
+    fn kept(&self, scope: &Scope, e: &Entry) -> Option<(String, u64)> {
+        self.keep_values?;
+        let v = Self::load_map(&self.value_file(&e.id));
+        let current = v.get("scope")? == scope.id.as_str() && v.get("updated_at")? == e.updated_at.as_str();
+        let age = now().checked_sub(v.get("read_at")?.as_u64()?)?;
+        current.then(|| (text(&v["value"]), age))
+    }
+
+    fn keep(&self, scope: &Scope, e: &Entry, value: &str) {
+        if self.keep_values.is_some() {
+            let v = json!({"value": value, "read_at": now(), "scope": scope.id, "updated_at": e.updated_at});
+            let file = self.value_file(&e.id);
+            // As with names: a config dir agents may not write just means the next run asks the store.
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(self.dir.join(VALUES))
+                .and_then(|_| write_private(&file, v.to_string().as_bytes()));
+        }
+    }
+
+    fn forget(&self, stale: impl Fn(&str, &str, &str) -> bool) {
+        let values = self.dir.join(VALUES);
+        if let (Err(e), Some(_)) = (forget(&values, stale), self.keep_values) {
+            eprintln!("open-agent-keys: cannot delete from {}: {e}; a later run may use a value that was replaced", values.display());
+        }
+    }
+
     fn cached(&self) -> BTreeMap<String, Entry> {
-        let entries: Option<Vec<Entry>> = self
-            .load_cache()
+        let entries: Option<Vec<Entry>> = Self::load_map(&self.cache_file())
             .into_iter()
             .map(|(id, e)| {
                 Some(Entry {
                     title: e["title"].as_str()?.to_owned(),
                     scope: e["scope"].as_str()?.to_owned(),
-                    tags: Vec::new(),
-                    updated_at: String::new(),
-                    note: None,
+                    tags: e["tags"].as_array()?.iter().map(text).collect(),
+                    updated_at: e["updated_at"].as_str()?.to_owned(),
+                    note: e["note"].as_str().map(str::to_owned),
                     id,
                 })
             })
@@ -364,26 +459,33 @@ impl Keys {
         entries.and_then(|e| self.by_name(e).ok()).unwrap_or_default()
     }
 
-    fn index(&self) -> BTreeMap<String, Entry> {
-        let old = self.load_cache();
+    fn index(&self) -> Result<BTreeMap<String, Entry>, Limited> {
+        let old = Self::load_map(&self.cache_file());
+        self.forget(|_, scope, _| self.scopes.iter().all(|s| s.id != scope));
         let mut fresh = Vec::new();
         for scope in &self.scopes {
-            for mut e in self.store.items(scope) {
+            let items = self.store.items(scope)?;
+            // Now, not at the end: the store may start refusing before every note is read.
+            self.forget(|id, s, version| s == scope.id && !items.iter().any(|e| e.id == id && e.updated_at == version));
+            for mut e in items {
                 if e.note.is_none() {
                     let prev = old.get(&e.id).filter(|p| p["updated_at"] == e.updated_at.as_str());
                     e.note = Some(match prev.and_then(|p| p["note"].as_str()) {
                         Some(note) => note.to_owned(),
-                        None => self.store.note(&scope.id, &e.id),
+                        None => self.store.note(&scope.id, &e.id)?,
                     });
                 }
                 fresh.push(e);
             }
         }
-        self.save_cache(&fresh);
-        self.by_name(fresh).unwrap_or_else(|e| die(e))
+        if let (Err(e), Some(_)) = (self.save_cache(&fresh), self.keep_values) {
+            eprintln!("open-agent-keys: cannot write {}: {e}; a later run may use a value that was replaced", self.cache_file().display());
+        }
+        Ok(self.by_name(fresh).unwrap_or_else(|e| die(e)))
     }
 
-    fn save_cache(&self, entries: &[Entry]) {
+    /// A config dir agents may not write (some sandboxes) just means the next run lists again.
+    fn save_cache(&self, entries: &[Entry]) -> io::Result<()> {
         let map: Map<String, Value> = entries
             .iter()
             .map(|e| {
@@ -391,23 +493,32 @@ impl Keys {
                 (e.id.clone(), v)
             })
             .collect();
-        // A config dir agents may not write (some sandboxes) just means the next run lists again.
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).and_then(|_| {
-            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(self.cache_file())?;
-            f.write_all(Value::Object(map).to_string().as_bytes())
-        });
+        write_private(&self.cache_file(), Value::Object(map).to_string().as_bytes())
     }
 
     fn entry(&self, name: &str) -> Entry {
-        self.index().remove(name).unwrap_or_else(|| die(format!("no secret named {name}; see `open-agent-keys list`")))
+        unlimited(self.index()).remove(name).unwrap_or_else(|| die(format!("no secret named {name}; see `open-agent-keys list`")))
     }
 
     fn read(&self, name: &str) -> String {
-        for lookup in [Self::cached, Self::index] {
+        for lookup in [|k: &Self| k.cached(), |k: &Self| unlimited(k.index())] {
             if let Some(e) = lookup(self).get(name) {
                 let scope = self.scope(&e.scope).expect("by_name keeps known scopes");
-                if let Some(value) = self.store.read(&scope.id, &e.id) {
-                    return value;
+                let kept = self.kept(scope, e);
+                if let Some((value, _)) = kept.as_ref().filter(|(_, age)| Some(*age) < self.keep_values) {
+                    return value.clone();
+                }
+                match self.store.read(&scope.id, &e.id) {
+                    Ok(Some(value)) => {
+                        self.keep(scope, e, &value);
+                        return value;
+                    }
+                    Ok(None) => {}
+                    Err(Limited(message)) => {
+                        let Some((value, age)) = kept else { die(message) };
+                        eprintln!("open-agent-keys: {} is rate-limiting; using {name} as read {} hours ago", self.store.cli(), age / 3600);
+                        return value;
+                    }
                 }
             }
         }
@@ -431,7 +542,15 @@ impl Keys {
 
 fn cmd_list(keys: &Keys, args: &[String]) {
     let word = args.first().map(|w| w.to_lowercase()).unwrap_or_default();
-    for (name, e) in keys.index() {
+    let entries = keys.index().unwrap_or_else(|Limited(message)| {
+        let cached = keys.cached();
+        if keys.keep_values.is_none() || cached.is_empty() {
+            die(message)
+        }
+        eprintln!("open-agent-keys: {} is rate-limiting; these names are from the last listing", keys.store.cli());
+        cached
+    });
+    for (name, e) in entries {
         let tags = e.tags.join(",");
         let note = e.note.unwrap_or_default();
         if format!("{name} {} {tags} {note}", e.title).to_lowercase().contains(&word) {
@@ -593,7 +712,8 @@ fn dotenv_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(ErrorKind::InvalidInput, "too many symbolic links"))
 }
 
-fn write_dotenv(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Replaces a file in one step, readable by its owner only.
+fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     staged.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
     staged.write_all(contents)?;
@@ -635,7 +755,7 @@ fn cmd_env(keys: &Keys, args: &[String]) {
         })
         .collect();
     lines.extend(values.iter().filter(|(k, _)| !done.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")));
-    write_dotenv(&target, (lines.join("\n") + "\n").as_bytes())
+    write_private(&target, (lines.join("\n") + "\n").as_bytes())
         .unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
     let names: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
     println!("wrote {} to {}", names.join(", "), path.display());
@@ -680,7 +800,7 @@ fn cmd_add(keys: &Keys, args: &[String]) {
         die("bws has no tags; leave out --tag")
     }
     let name = Keys::name(scope, &title);
-    if keys.index().contains_key(&name) {
+    if unlimited(keys.index()).contains_key(&name) {
         die(format!("{name} already exists; pick another title"))
     }
     let mut input = String::new();
@@ -701,7 +821,7 @@ fn cmd_note(keys: &Keys, args: &[String]) {
     let e = keys.entry(name);
     let scope = keys.scope(&e.scope).expect("by_name keeps known scopes");
     keys.store.set_note(&scope.id, &e.id, text);
-    keys.index();
+    unlimited(keys.index());
     println!("updated note of {name}");
 }
 
@@ -710,7 +830,8 @@ fn cmd_rm(keys: &Keys, args: &[String]) {
     let e = keys.entry(name);
     let scope = keys.scope(&e.scope).expect("by_name keeps known scopes");
     keys.store.remove(&scope.id, &e.id);
-    keys.index();
+    keys.forget(|id, _, _| id == e.id);
+    unlimited(keys.index());
     println!("removed {name}");
 }
 
