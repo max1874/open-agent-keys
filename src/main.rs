@@ -278,6 +278,30 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The folder of kept values, inside the config directory.
+const VALUES: &str = "kept-values";
+
+/// Deletes the kept values whose (item id, scope id, version) `stale` picks. Files this tool did not
+/// write stay.
+fn forget(dir: &Path, stale: impl Fn(&str, &str, &str) -> bool) -> io::Result<()> {
+    let files = match fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        let file = file?;
+        let v = Keys::load_map(&file.path());
+        let (Some(scope), Some(version), true) = (v.get("scope"), v.get("updated_at"), v.contains_key("read_at")) else { continue };
+        if stale(&file.file_name().to_string_lossy(), &text(scope), &text(version)) {
+            match fs::remove_file(file.path()) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Keys {
     store: Store,
     scopes: Vec<Scope>,
@@ -318,13 +342,11 @@ impl Keys {
         let keep_values = store.get("cache_values").map(|t| {
             duration(t).unwrap_or_else(|| die(format!("{}: `cache_values` takes hours or days, such as 24h or 7d", path.display())))
         });
-        let values = dir.join("values");
         if keep_values.is_none() {
             // Turned off: nothing it kept stays behind, whatever state the token is in.
-            match fs::remove_dir_all(&values) {
-                Err(e) if e.kind() != ErrorKind::NotFound => die(format!("cannot delete {}: {e}; tell the user", values.display())),
-                _ => {}
-            }
+            let values = dir.join(VALUES);
+            forget(&values, |_, _, _| true).unwrap_or_else(|e| die(format!("cannot delete from {}: {e}; tell the user", values.display())));
+            let _ = fs::remove_dir(values);
         }
         let token_file = store.get("token_file").map_or_else(|| dir.join("token"), |t| expand(t));
         let token = fs::read_to_string(&token_file)
@@ -379,7 +401,7 @@ impl Keys {
     /// One file per item, so agents reading different keys at once do not overwrite each other.
     /// Only with `cache_values`.
     fn value_file(&self, id: &str) -> PathBuf {
-        self.dir.join("values").join(id)
+        self.dir.join(VALUES).join(id)
     }
 
     fn load_map(path: &Path) -> Map<String, Value> {
@@ -407,19 +429,15 @@ impl Keys {
             let _ = fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(self.dir.join("values"))
+                .create(self.dir.join(VALUES))
                 .and_then(|_| write_private(&file, v.to_string().as_bytes()));
         }
     }
 
-    /// Deletes kept values whose (item id, scope id, version) `stale` says are no longer the store's.
     fn forget(&self, stale: impl Fn(&str, &str, &str) -> bool) {
-        for file in fs::read_dir(self.dir.join("values")).into_iter().flatten().flatten() {
-            let v = Self::load_map(&file.path());
-            let field = |name| v.get(name).map(text).unwrap_or_default();
-            if stale(&file.file_name().to_string_lossy(), &field("scope"), &field("updated_at")) {
-                let _ = fs::remove_file(file.path());
-            }
+        let values = self.dir.join(VALUES);
+        if let (Err(e), Some(_)) = (forget(&values, stale), self.keep_values) {
+            eprintln!("open-agent-keys: cannot delete from {}: {e}; a later run may use a value that was replaced", values.display());
         }
     }
 

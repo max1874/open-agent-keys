@@ -166,12 +166,12 @@ type = 1password
 cache_values = 24h
 ```
 
-- **Within that time** (`h` or `d`), a key read before comes from the `values` folder in the config directory and costs no request.
+- **Within that time** (`h` or `d`), a key read before comes from the `kept-values` folder in the config directory and costs no request.
 - **While the store is rate-limiting**, an older kept value is used as well, with a line on stderr saying how old it is. `list` shows the names it last saw. Any other failure still stops the command.
 - **When you replace a key** in the store, run `open-agent-keys list`: it drops the values of items that changed or went away. Until then, the old value can be used for as long as you set.
 - **Turning it off** (removing the line) deletes them at the next command.
 
-It is off by default because the values then sit on your disk, unencrypted, in files only you can read (mode 600). The token file beside it already opens the same keys, with one difference: revoking the token does not take back values already kept. Delete `values` too.
+It is off by default because the values then sit on your disk, unencrypted, in files only you can read (mode 600). The token file beside it already opens the same keys, with one difference: revoking the token does not take back values already kept. Delete `kept-values` too.
 
 ## 1Password and Bitwarden compared
 
@@ -197,7 +197,7 @@ Bitwarden's regular password manager CLI (`bw`) is not supported, on purpose. It
 **It does not protect against:**
 
 - **A child command that prints or logs a value in another form.** `run` masks the value as is, percent-encoded and in base64. Fewer than 12 bytes of it, a value the child derives from it (a password decoded out of a JSON bundle), or a value written to a file or sent over the network gets through.
-- **An agent that reads the token file**, or the `values` folder with `cache_values` on. The agent runs as you, and `open-agent-keys` needs those files, so the agent can read them, or call `op` or `bws` directly. The instructions forbid it, and the token's grant limits what it reaches. Keep them at mode 600, and revoke the service account or machine account if the machine is compromised.
+- **An agent that reads the token file**, or the `kept-values` folder with `cache_values` on. The agent runs as you, and `open-agent-keys` needs those files, so the agent can read them, or call `op` or `bws` directly. The instructions forbid it, and the token's grant limits what it reaches. Keep them at mode 600, and revoke the service account or machine account if the machine is compromised.
 - **An agent that ignores its instructions** and runs `env` into a file it then reads. The instructions and the transcript make that visible, not impossible.
 
 ## FAQ

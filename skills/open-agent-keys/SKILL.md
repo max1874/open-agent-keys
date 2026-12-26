@@ -23,7 +23,7 @@ what stays the same across versions.
 - If a command fails, report the error to the user and stop. Do not search files,
   shell history, app configs or browser profiles for keys, and do not retry in
   another form.
-- Never read its token file or its `values` folder, or call `op` or `bws` with it yourself. Never use the
+- Never read its token file or its `kept-values` folder, or call `op` or `bws` with it yourself. Never use the
   password manager's own app, browser extension, or CLI signed in as the user:
   those see the user's personal vault.
 - A name that starts with a scope prefix (such as `WORK_`) serves that scope's work
