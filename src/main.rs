@@ -6,7 +6,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
@@ -117,8 +117,9 @@ impl Store {
     }
 
     fn fail(&self, out: &Output) -> Limited {
-        let err: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect();
-        let message = format!("{} failed (tell the user; do not look for keys elsewhere): {err}", self.cli());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let start: String = err.trim().chars().take(300).collect();
+        let message = format!("{} failed (tell the user; do not look for keys elsewhere): {start}", self.cli());
         if err.to_lowercase().contains("too many requests") { Limited(message) } else { die(message) }
     }
 
@@ -314,6 +315,17 @@ impl Keys {
         if scopes.is_empty() || scopes.iter().any(|s| s.id.is_empty()) {
             die(format!("{}: add at least one [scope NAME] section with an id", path.display()))
         }
+        let keep_values = store.get("cache_values").map(|t| {
+            duration(t).unwrap_or_else(|| die(format!("{}: `cache_values` takes hours or days, such as 24h or 7d", path.display())))
+        });
+        let values = dir.join("values");
+        if keep_values.is_none() {
+            // Turned off: nothing it kept stays behind, whatever state the token is in.
+            match fs::remove_dir_all(&values) {
+                Err(e) if e.kind() != ErrorKind::NotFound => die(format!("cannot delete {}: {e}; tell the user", values.display())),
+                _ => {}
+            }
+        }
         let token_file = store.get("token_file").map_or_else(|| dir.join("token"), |t| expand(t));
         let token = fs::read_to_string(&token_file)
             .unwrap_or_else(|e| die(format!("cannot read {}: {e}; tell the user, do not look for keys elsewhere", token_file.display())))
@@ -322,18 +334,7 @@ impl Keys {
         if token.is_empty() {
             die(format!("{} is empty; tell the user", token_file.display()))
         }
-        let keep_values = store.get("cache_values").map(|t| {
-            duration(t).unwrap_or_else(|| die(format!("{}: `cache_values` takes hours or days, such as 24h or 7d", path.display())))
-        });
-        let keys = Keys { store: Store { kind, token }, scopes, dir, keep_values };
-        if keep_values.is_none() {
-            // Turned off: nothing it kept stays behind.
-            match fs::remove_file(keys.values_file()) {
-                Err(e) if e.kind() != ErrorKind::NotFound => die(format!("cannot delete {}: {e}; tell the user", keys.values_file().display())),
-                _ => {}
-            }
-        }
-        keys
+        Keys { store: Store { kind, token }, scopes, dir, keep_values }
     }
 
     fn scope(&self, name: &str) -> Option<&Scope> {
@@ -375,9 +376,10 @@ impl Keys {
         self.dir.join("cache.json")
     }
 
-    /// Values by item id, with the time each was read. Only with `cache_values`.
-    fn values_file(&self) -> PathBuf {
-        self.dir.join("values.json")
+    /// One file per item, so agents reading different keys at once do not overwrite each other.
+    /// Only with `cache_values`.
+    fn value_file(&self, id: &str) -> PathBuf {
+        self.dir.join("values").join(id)
     }
 
     fn load_map(path: &Path) -> Map<String, Value> {
@@ -387,20 +389,37 @@ impl Keys {
         }
     }
 
-    /// The kept value of an item and its age in seconds.
-    fn kept(&self, id: &str) -> Option<(String, u64)> {
+    /// The kept value of an item and its age in seconds. It counts only for the vault or project it
+    /// was read from and the item version last listed, so a listing retires it wherever it was copied.
+    fn kept(&self, scope: &Scope, e: &Entry) -> Option<(String, u64)> {
         self.keep_values?;
-        let values = Self::load_map(&self.values_file());
-        let v = values.get(id)?;
-        Some((v["value"].as_str()?.to_owned(), now().checked_sub(v["read_at"].as_u64()?)?))
+        let v = Self::load_map(&self.value_file(&e.id));
+        let current = v.get("scope")? == scope.id.as_str() && v.get("updated_at")? == e.updated_at.as_str();
+        let age = now().checked_sub(v.get("read_at")?.as_u64()?)?;
+        current.then(|| (text(&v["value"]), age))
     }
 
-    fn update_values(&self, change: impl FnOnce(&mut Map<String, Value>)) {
+    fn keep(&self, scope: &Scope, e: &Entry, value: &str) {
         if self.keep_values.is_some() {
-            let mut values = Self::load_map(&self.values_file());
-            change(&mut values);
+            let v = json!({"value": value, "read_at": now(), "scope": scope.id, "updated_at": e.updated_at});
+            let file = self.value_file(&e.id);
             // As with names: a config dir agents may not write just means the next run asks the store.
-            let _ = write_private(&self.values_file(), Value::Object(values).to_string().as_bytes());
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(self.dir.join("values"))
+                .and_then(|_| write_private(&file, v.to_string().as_bytes()));
+        }
+    }
+
+    /// Deletes kept values whose (item id, scope id, version) `stale` says are no longer the store's.
+    fn forget(&self, stale: impl Fn(&str, &str, &str) -> bool) {
+        for file in fs::read_dir(self.dir.join("values")).into_iter().flatten().flatten() {
+            let v = Self::load_map(&file.path());
+            let field = |name| v.get(name).map(text).unwrap_or_default();
+            if stale(&file.file_name().to_string_lossy(), &field("scope"), &field("updated_at")) {
+                let _ = fs::remove_file(file.path());
+            }
         }
     }
 
@@ -424,12 +443,16 @@ impl Keys {
 
     fn index(&self) -> Result<BTreeMap<String, Entry>, Limited> {
         let old = Self::load_map(&self.cache_file());
-        let unchanged = |e: &Entry| old.get(&e.id).filter(|p| p["updated_at"] == e.updated_at.as_str());
+        self.forget(|_, scope, _| self.scopes.iter().all(|s| s.id != scope));
         let mut fresh = Vec::new();
         for scope in &self.scopes {
-            for mut e in self.store.items(scope)? {
+            let items = self.store.items(scope)?;
+            // Now, not at the end: the store may start refusing before every note is read.
+            self.forget(|id, s, version| s == scope.id && !items.iter().any(|e| e.id == id && e.updated_at == version));
+            for mut e in items {
                 if e.note.is_none() {
-                    e.note = Some(match unchanged(&e).and_then(|p| p["note"].as_str()) {
+                    let prev = old.get(&e.id).filter(|p| p["updated_at"] == e.updated_at.as_str());
+                    e.note = Some(match prev.and_then(|p| p["note"].as_str()) {
                         Some(note) => note.to_owned(),
                         None => self.store.note(&scope.id, &e.id)?,
                     });
@@ -437,13 +460,14 @@ impl Keys {
                 fresh.push(e);
             }
         }
-        // Before the new dates are saved: an item that changed or went away takes its value with it.
-        self.update_values(|values| values.retain(|id, _| fresh.iter().any(|e| e.id == *id && unchanged(e).is_some())));
-        self.save_cache(&fresh);
+        if let (Err(e), Some(_)) = (self.save_cache(&fresh), self.keep_values) {
+            eprintln!("open-agent-keys: cannot write {}: {e}; a later run may use a value that was replaced", self.cache_file().display());
+        }
         Ok(self.by_name(fresh).unwrap_or_else(|e| die(e)))
     }
 
-    fn save_cache(&self, entries: &[Entry]) {
+    /// A config dir agents may not write (some sandboxes) just means the next run lists again.
+    fn save_cache(&self, entries: &[Entry]) -> io::Result<()> {
         let map: Map<String, Value> = entries
             .iter()
             .map(|e| {
@@ -451,11 +475,7 @@ impl Keys {
                 (e.id.clone(), v)
             })
             .collect();
-        // A config dir agents may not write (some sandboxes) just means the next run lists again.
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).and_then(|_| {
-            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(self.cache_file())?;
-            f.write_all(Value::Object(map).to_string().as_bytes())
-        });
+        write_private(&self.cache_file(), Value::Object(map).to_string().as_bytes())
     }
 
     fn entry(&self, name: &str) -> Entry {
@@ -465,14 +485,14 @@ impl Keys {
     fn read(&self, name: &str) -> String {
         for lookup in [|k: &Self| k.cached(), |k: &Self| unlimited(k.index())] {
             if let Some(e) = lookup(self).get(name) {
-                let kept = self.kept(&e.id);
+                let scope = self.scope(&e.scope).expect("by_name keeps known scopes");
+                let kept = self.kept(scope, e);
                 if let Some((value, _)) = kept.as_ref().filter(|(_, age)| Some(*age) < self.keep_values) {
                     return value.clone();
                 }
-                let scope = self.scope(&e.scope).expect("by_name keeps known scopes");
                 match self.store.read(&scope.id, &e.id) {
                     Ok(Some(value)) => {
-                        self.update_values(|v| drop(v.insert(e.id.clone(), json!({"value": value, "read_at": now()}))));
+                        self.keep(scope, e, &value);
                         return value;
                     }
                     Ok(None) => {}
@@ -506,7 +526,7 @@ fn cmd_list(keys: &Keys, args: &[String]) {
     let word = args.first().map(|w| w.to_lowercase()).unwrap_or_default();
     let entries = keys.index().unwrap_or_else(|Limited(message)| {
         let cached = keys.cached();
-        if cached.is_empty() {
+        if keys.keep_values.is_none() || cached.is_empty() {
             die(message)
         }
         eprintln!("open-agent-keys: {} is rate-limiting; these names are from the last listing", keys.store.cli());
@@ -792,6 +812,7 @@ fn cmd_rm(keys: &Keys, args: &[String]) {
     let e = keys.entry(name);
     let scope = keys.scope(&e.scope).expect("by_name keeps known scopes");
     keys.store.remove(&scope.id, &e.id);
+    keys.forget(|id, _, _| id == e.id);
     unlimited(keys.index());
     println!("removed {name}");
 }
